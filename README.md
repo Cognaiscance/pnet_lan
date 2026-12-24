@@ -39,10 +39,14 @@ The file stores one `updated_at` for the whole list, and a `received_at` for
 each of this user's devices that has the client installed. The client does
 not open the file.
 
-On startup the client sends `FETCH` to `pnet-lan-server` on the rank-1
-server-grade node. That server answers with the list and sets `received_at`.
-A contact's client gets no answer. A retry does not move `received_at`
-backward.
+The client sends `FETCH` to `pnet-lan-server` on the rank-1 server-grade
+node, and repeats that request about once a second until a list arrives.
+The directory from process start is not enough: the server may be missing
+then, and a device that joins later is absent from it. Each wake rereads
+the local directory, and a push is confirmed with the server in that
+current directory. The server answers a fetch with the list and sets
+`received_at`. A contact's client gets no answer. A retry does not move
+`received_at` backward.
 
 A TCP or UDP packet sent to an address in the list is stripped of its
 addresses and sent through pNet to the device that address names. The

@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::directory::{choose_role, parse_get_data, record_server, role_summary, ProcessKind};
@@ -127,15 +128,67 @@ fn run(kind: ProcessKind) -> Result<(), String> {
     Ok(())
 }
 
-fn request_list(client: &NodeClient, token: &[u8; 16], dir: &crate::directory::Directory) {
-    let Some((device, app)) = record_server(dir) else {
-        log::info!("The rank-1 server is not running pnet-lan-server yet.");
-        return;
-    };
-    match client.send(token, &device, &app, &fetch_request()) {
-        Ok(()) => log::info!("Asked the server for the address list."),
-        Err(err) => log::info!("Could not ask for the address list: {err}"),
+/// Ask for the list again until one arrives. The rank-1 server may be absent
+/// from the directory at startup, and a later device is invisible until the
+/// directory is reread.
+enum ClientTick {
+    Idle,
+    Fetch,
+    WaitForServer,
+}
+
+fn client_tick(got_list: bool, server_known: bool) -> ClientTick {
+    if got_list {
+        ClientTick::Idle
+    } else if server_known {
+        ClientTick::Fetch
+    } else {
+        ClientTick::WaitForServer
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum FetchNotice {
+    NoServer,
+    Sent,
+    Failed(String),
+}
+
+struct FetchLog {
+    last: Option<FetchNotice>,
+}
+
+fn ask_for_list(
+    client: &NodeClient,
+    token: &[u8; 16],
+    server: Option<([u8; 16], [u8; 16])>,
+    got_list: bool,
+    log_state: &mut FetchLog,
+) {
+    let notice = match client_tick(got_list, server.is_some()) {
+        ClientTick::Idle => return,
+        ClientTick::WaitForServer => FetchNotice::NoServer,
+        ClientTick::Fetch => {
+            let Some((device, app)) = server else {
+                return;
+            };
+            match client.send(token, &device, &app, &fetch_request()) {
+                Ok(()) => FetchNotice::Sent,
+                Err(err) => FetchNotice::Failed(err.to_string()),
+            }
+        }
+    };
+    if log_state.last.as_ref() == Some(&notice) {
+        return;
+    }
+    match &notice {
+        FetchNotice::NoServer => {
+            log::info!("The rank-1 server is not running pnet-lan-server yet.");
+        }
+        FetchNotice::Sent => log::info!("Asked the server for the address list."),
+        FetchNotice::Failed(err) => log::info!("Could not ask for the address list: {err}"),
+    }
+    log_state.last = Some(notice);
 }
 
 fn serve_client(
@@ -166,17 +219,34 @@ fn serve_client(
             outbound_token,
         );
     });
-    request_list(&client, token, dir);
+    push.set_read_timeout(Some(RETRY))
+        .map_err(|err| format!("push socket: {err}"))?;
+    let mut got_list = false;
+    let mut fetch_log = FetchLog { last: None };
+    let server = {
+        let current = directory.lock().map_err(|_| "directory lock".to_string())?;
+        record_server(&current)
+    };
+    ask_for_list(&client, token, server, got_list, &mut fetch_log);
     let mut buf = [0u8; 65535];
     loop {
-        let n = match push.recv(&mut buf) {
-            Ok(n) => n,
+        let received = match push.recv(&mut buf) {
+            Ok(n) => Some(n),
+            Err(err) if is_timeout(&err) => None,
             Err(err) => return Err(format!("push socket: {err}")),
+        };
+        refresh_directory(&client, token, &directory);
+        let Some(n) = received else {
+            let server = {
+                let current = directory.lock().map_err(|_| "directory lock".to_string())?;
+                record_server(&current)
+            };
+            ask_for_list(&client, token, server, got_list, &mut fetch_log);
+            continue;
         };
         let Some((sender, payload)) = decode_push(&buf[..n]) else {
             continue;
         };
-        refresh_directory(&client, token, &directory);
         let current = directory.lock().map_err(|_| "directory lock".to_string())?;
         let mut saved = rows.lock().map_err(|_| "address list lock".to_string())?;
         if forward::unwrap_packet(payload).is_some() {
@@ -193,14 +263,16 @@ fn serve_client(
             let claim = claim_for(&dir.local_device, &list);
             tun::apply(&interface.name, &claim)?;
             *saved = list;
+            got_list = true;
             log::info!("{}", tun::describe(&claim));
         }
+        let server = record_server(&current);
         drop(saved);
         drop(current);
         let Some(updated_at) = pushed_updated_at(payload) else {
             continue;
         };
-        let Some((device, app)) = record_server(dir) else {
+        let Some((device, app)) = server else {
             continue;
         };
         if let Err(err) = client.send(token, &device, &app, &ack_message(updated_at)) {
@@ -242,6 +314,10 @@ fn forward_outbound(
             continue;
         };
         let Some(app) = client_app(&directory, &device) else {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                log::info!("A device in the address list has no pnet-lan-client yet.");
+            }
             continue;
         };
         if let Err(err) = client.send(&token, &device, &app, &payload) {
@@ -377,4 +453,20 @@ fn token_prefix(token: &[u8; 16]) -> String {
         .take(4)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_keeps_asking_until_the_server_and_the_list_are_known() {
+        assert!(matches!(
+            client_tick(false, false),
+            ClientTick::WaitForServer
+        ));
+        assert!(matches!(client_tick(false, true), ClientTick::Fetch));
+        assert!(matches!(client_tick(true, false), ClientTick::Idle));
+        assert!(matches!(client_tick(true, true), ClientTick::Idle));
+    }
 }

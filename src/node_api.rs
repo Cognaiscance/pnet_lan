@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::directory::ProcessKind;
@@ -153,6 +154,9 @@ fn push_str(buf: &mut Vec<u8>, text: &str) {
 
 pub struct NodeClient {
     socket: UdpSocket,
+    /// One owner at a time. The forwarder and the directory refresh share this
+    /// socket, and a reply read by the wrong call is an "unexpected reply".
+    io: Mutex<()>,
 }
 
 impl NodeClient {
@@ -160,7 +164,10 @@ impl NodeClient {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
         socket.connect(addr)?;
         socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            io: Mutex::new(()),
+        })
     }
 
     pub fn register(&self, alias: &str, push_port: u16) -> Result<[u8; 16], NodeError> {
@@ -186,6 +193,7 @@ impl NodeClient {
         dest_app: &[u8; 16],
         payload: &[u8],
     ) -> Result<(), NodeError> {
+        let _guard = self.lock();
         self.socket
             .send(&send_packet(token, dest_device, dest_app, payload))
             .map_err(NodeError::Io)?;
@@ -199,12 +207,17 @@ impl NodeClient {
         result
     }
 
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.io.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn round_trip(&self, packet: &[u8], attempts: u32) -> Result<Vec<u8>, NodeError> {
         let mut last = NodeError::Timeout;
         for attempt in 0..attempts {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(200));
             }
+            let _guard = self.lock();
             if let Err(err) = self.socket.send(packet) {
                 last = NodeError::Io(err);
                 continue;
